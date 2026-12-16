@@ -1,0 +1,51 @@
+{
+  "name": "echonote",
+  "version": "1.0.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "dev:server": "bun --watch server/index.ts",
+    "dev:client": "vite --port 22601 --host 127.0.0.1",
+    "dev": "bun run dev:server & bun run dev:client",
+    "build": "vite build",
+    "start": "bun run server/index.ts",
+    "build:preview": "vite build --mode preview --outDir dist/preview",
+    "preview": "bun run build:preview && bun run server/index.ts --preview",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test ./tests/",
+    "test:live": "ECHONOTE_LIVE_TESTS=1 bun test ./tests/ -t 真实解析",
+    "test:preview": "bun run build:preview && bun run tests/preview-e2e.ts",
+    "check:youtube": "bun tests/check-youtube.ts",
+    "library": "bun scripts/library.ts",
+    "test:reader": "bun run build:preview && bun tests/reader-e2e.ts",
+    "test:site": "bash tests/site.sh",
+    "test:library": "bun run build:preview && bun tests/library-e2e.ts",
+    "release:check": "bun scripts/attributions.ts --check && bun scripts/release.ts --check",
+    "release:pack": "bun scripts/attributions.ts --check && bun scripts/release.ts --pack",
+    "release:audit": "bun scripts/audit.ts --git",
+    "release:guard": "bun scripts/audit.ts --install-hook"
+  },
+  "dependencies": {
+    "hono": "^4.7.10",
+    "lucide-react": "^0.511.0",
+    "motion": "^12.12.1",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1",
+    "zod": "^3.25.28"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.7",
+    "@types/bun": "^1.2.13",
+    "@types/react": "^19.1.2",
+    "@types/react-dom": "^19.1.2",
+    "@vitejs/plugin-react": "^4.5.0",
+    "playwright-core": "^1.66.0",
+    "tailwindcss": "^4.1.7",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5"
+  },
+  "packageManager": "bun@1.3.11"
+}
