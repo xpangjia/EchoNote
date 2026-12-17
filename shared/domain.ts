@@ -1,4 +1,4 @@
-export const PLATFORMS = ["xiaoyuzhou", "youtube", "bilibili", "douyin", "weibo"] as const;
+export const PLATFORMS = ["xiaoyuzhou", "youtube", "bilibili", "wechat", "douyin", "weibo"] as const;
 export type Platform = (typeof PLATFORMS)[number];
 
 export type ItemSource = Platform | "local" | "local_media";
@@ -47,6 +47,13 @@ export const PLATFORM_REGISTRY: Record<ItemSource, PlatformMeta> = {
     accentColor: "#FB7299",
     placeholderExample: "https://www.bilibili.com/video/BV...",
   },
+  wechat: {
+    id: "wechat",
+    label: "微信视频号",
+    shortLabel: "视频号",
+    accentColor: "#079966",
+    placeholderExample: "https://weixin.qq.com/sph/...",
+  },
   douyin: {
     id: "douyin",
     label: "抖音",
@@ -66,6 +73,8 @@ export const PLATFORM_REGISTRY: Record<ItemSource, PlatformMeta> = {
 export const RESOLVER_STRATEGIES = [
   "local_subtitle",
   "xiaoyuzhou_next_data",
+  "wechat_preview",
+  "wechat_video",
   "douyin_app_xgorgon",
   "douyin_open_cli",
   "douyin_ytdlp",
@@ -88,6 +97,16 @@ export interface ResolverStrategyMeta {
 }
 
 export const RESOLVER_STRATEGY_REGISTRY: Record<ResolverStrategyId, ResolverStrategyMeta> = {
+  wechat_preview: {
+    id: "wechat_preview",
+    label: "视频号分享页",
+    description: "保留分享页信息。可在原笔记补充有权使用的文件或文稿。",
+  },
+  wechat_video: {
+    id: "wechat_video",
+    label: "视频号公开媒体",
+    description: "从分享页提供的公开视频提取音轨",
+  },
   local_subtitle: {
     id: "local_subtitle",
     label: "本地字幕",
@@ -162,6 +181,7 @@ export const RESOLVER_STRATEGY_REGISTRY: Record<ResolverStrategyId, ResolverStra
 
 export const JOB_STAGES = [
   "queued",
+  "awaiting_media",
   "resolving",
   "downloading",
   "transcribing",
@@ -182,7 +202,8 @@ export const ACTIVE_STAGES: ReadonlySet<JobStage> = new Set([
 
 export const ALLOWED_STAGE_TRANSITIONS: Record<JobStage, readonly JobStage[]> = {
   queued: ["resolving", "failed", "cancelled"],
-  resolving: ["downloading", "transcribing", "summarizing", "ready", "failed", "cancelled"],
+  resolving: ["awaiting_media", "downloading", "transcribing", "summarizing", "ready", "failed", "cancelled"],
+  awaiting_media: ["resolving"],
   downloading: ["transcribing", "failed", "cancelled"],
   transcribing: ["summarizing", "ready", "failed", "cancelled"],
   summarizing: ["ready", "failed", "cancelled"],
@@ -396,9 +417,15 @@ export interface SummaryVersion {
 export const LIBRARY_STATES = ["active", "pinned", "archived"] as const;
 export type LibraryState = (typeof LIBRARY_STATES)[number];
 
+export interface ArchiveFolder {
+  id: string;
+  name: string;
+}
+
 export interface MediaItemSummary {
   id: string;
   libraryState: LibraryState;
+  folderId: string | null;
   platform: ItemSource;
   sourceUrl: string;
   externalId: string | null;
@@ -422,13 +449,17 @@ export interface MediaItemSummary {
   updatedAt: string;
 }
 
+export function isUserMedia(item: Pick<MediaItemSummary, "platform" | "resolverStrategy">) {
+  return item.platform === "local_media" || (item.platform === "wechat" && item.resolverStrategy === "wechat_preview");
+}
+
 export function canRecoverWithSubtitles(item: MediaItemSummary): boolean {
+  if (item.segmentCount !== 0 || item.hasAudio) return false;
+  if (item.platform === "wechat") return item.stage === "awaiting_media";
   return (
     item.platform === "youtube" &&
     item.stage === "failed" &&
-    (item.errorCode === "YOUTUBE_RATE_LIMITED" || item.errorCode === "YOUTUBE_VERIFICATION_REQUIRED") &&
-    item.segmentCount === 0 &&
-    !item.hasAudio
+    (item.errorCode === "YOUTUBE_RATE_LIMITED" || item.errorCode === "YOUTUBE_VERIFICATION_REQUIRED")
   );
 }
 
@@ -442,10 +473,12 @@ export interface ImportFailure {
 
 export interface MediaItemDetail extends MediaItemSummary {
   transcriptRevision: number;
+  attachmentMaxMinutes?: number;
   importFailures: ImportFailure[];
   audioUrl: string | null;
   localAudioPath: string | null;
   cachedAudioBytes?: number;
+  localVideoBytes?: number;
   transcribedSec?: number | null;
   shownotesHtml: string | null;
   segments: TranscriptSegment[];

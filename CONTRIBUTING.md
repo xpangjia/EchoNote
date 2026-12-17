@@ -10,10 +10,11 @@ bun run test:site
 bun run test:preview
 bun tests/reader-e2e.ts
 bun tests/library-e2e.ts
+bun tests/pdf-e2e.ts
 bun run release:check
 ```
 
-默认测试使用临时数据库和模拟平台、模型。若已安装 yt-dlp，会另用本机 HTTP 服务验证字幕成功和限流响应。不需要真实账号和凭据。完整媒体用例需要 FFmpeg 和 ffprobe。浏览器测试使用本机 Chromium，可通过 CHROME_PATH 指定可执行文件。预览构建会刷新 dist/preview，运行测试时请使用独立工作目录。截图在 tests/artifacts/preview，不要提交含真实笔记的截图。
+默认测试使用临时数据库和模拟平台、模型。若已安装 yt-dlp，会另用本机 HTTP 服务验证字幕成功和限流响应。不需要真实账号和凭据。完整媒体用例需要 FFmpeg 和 ffprobe。浏览器测试使用本机 Chromium，可通过 CHROME_PATH 指定可执行文件。PDF 测试会下载三份合成示例，安装 Poppler 的 pdftotext 和中文字体后还会核对 PDF 正文。预览构建会刷新 dist/preview，运行测试时请使用独立工作目录。截图在 tests/artifacts/preview，不要提交含真实笔记的截图。
 
 平台集成只用授权样本。先设置 ECHONOTE_SAMPLE_URL，再运行 `bun run test:live`。此命令会访问真实站点。YouTube 单项诊断可用 `bun run check:youtube '授权链接'`，默认不读取浏览器 Cookie，下载音频需另加 --audio。
 

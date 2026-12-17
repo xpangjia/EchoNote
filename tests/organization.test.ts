@@ -36,6 +36,16 @@ function library() {
       const result = await app.request("/api/items?q=" + encodeURIComponent(q));
       return (await result.json()).items;
     },
+    async folders() {
+      return (await (await app.request("/api/items")).json()).folders;
+    },
+    folder(method: "POST" | "PATCH" | "DELETE", body?: object, id = "") {
+      return app.request("/api/folders" + (id ? "/" + id : ""), {
+        method,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    },
     patch(id: string, body: string) {
       return app.request(`/api/items/${id}/library`, {
         method: "PATCH",
@@ -54,6 +64,64 @@ function library() {
     },
   };
 }
+
+test("旧归档留在未分类，按节目建文件夹、移动、改名和删除文件夹都保留笔记", async () => {
+  using lib = library();
+  const original = lib.add("日出");
+  await lib.set(original.id, "archived");
+  lib.reopen((db) => {
+    if (db.query("SELECT 1 FROM pragma_table_info('items') WHERE name='folder_id'").get()) {
+      db.exec("ALTER TABLE items DROP COLUMN folder_id");
+    }
+    db.exec("DROP TABLE IF EXISTS archive_folders");
+  });
+  expect(await lib.folders()).toEqual([]);
+  const archived = { ...original, libraryState: "archived" as const, folderId: null };
+  expect(lib.store.getItemDetail(original.id)).toEqual(archived);
+  const created = await lib.folder("POST", { name: "  城市漫步  ", itemId: original.id });
+  expect(created.status).toBe(201);
+  const { folder } = await created.json();
+  expect(folder.name).toBe("城市漫步");
+  lib.reopen();
+  expect(await lib.folders()).toEqual([folder]);
+  await lib.set(original.id, "archived");
+  expect(lib.store.getItemDetail(original.id)).toEqual({ ...archived, folderId: folder.id });
+  const { folder: topic } = await (await lib.folder("POST", { name: "读书" })).json();
+  const move = (folderId: string | null) =>
+    lib.patch(original.id, JSON.stringify({ libraryState: "archived", folderId }));
+  expect((await move(topic.id)).status).toBe(200);
+  expect((await lib.folder("PATCH", { name: "文学" }, topic.id)).status).toBe(200);
+  expect(await lib.folders()).toContainEqual({ ...topic, name: "文学" });
+  expect((await lib.list("朝霞"))[0]?.folderId).toBe(topic.id);
+  await lib.set(original.id, "active");
+  expect(lib.store.getItemDetail(original.id)).toEqual(original);
+  await move(topic.id);
+  await move(null);
+  expect(lib.store.getItemDetail(original.id)).toEqual(archived);
+  await move(topic.id);
+  expect((await lib.folder("DELETE", undefined, topic.id)).status).toBe(200);
+  lib.reopen();
+  expect(lib.store.getItemDetail(original.id)).toEqual(archived);
+  expect(await lib.folders()).toEqual([folder]);
+});
+
+test("无效文件夹名、重复命名和过期操作不改变笔记或遗留空文件夹", async () => {
+  using lib = library();
+  const original = lib.add("日出");
+  for (const name of ["", "  ", "长".repeat(81), "a\nb"]) {
+    expect((await lib.folder("POST", { name })).status).toBe(400);
+  }
+  const { folder } = await (await lib.folder("POST", { name: "AI" })).json();
+  expect((await lib.folder("POST", { name: " ai ", itemId: original.id })).status).toBe(409);
+  expect((await lib.folder("POST", { name: "文艺", itemId: "missing" })).status).toBe(404);
+  expect((await lib.folder("DELETE", undefined, "missing")).status).toBe(404);
+  const patch = (libraryState: LibraryState, folderId: string) =>
+    lib.patch(original.id, JSON.stringify({ libraryState, folderId }));
+  expect((await patch("pinned", folder.id)).status).toBe(400);
+  expect((await patch("archived", "missing")).status).toBe(404);
+  expect(await lib.folders()).toEqual([folder]);
+  expect(lib.store.getItemDetail(original.id)).toEqual(original);
+});
 
 test("旧资料库默认未置顶，归档、重启与恢复保留原内容和修改时间", async () => {
   using lib = library();

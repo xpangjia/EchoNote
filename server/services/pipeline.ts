@@ -1,4 +1,5 @@
 import { translationSettings } from "../../shared/engines";
+import { isUserMedia } from "../../shared/domain";
 import { statSync } from "node:fs";
 import { join } from "node:path";
 import type {
@@ -114,7 +115,7 @@ export class PipelineOrchestrator {
     if (this.activeControllers.has(itemId)) return false;
     const item = this.store.getItemDetail(itemId);
     if (!item || !item.localAudioPath) return false;
-    const localMedia = item.platform === "local_media";
+    const localMedia = isUserMedia(item);
     if (localMedia && !statSync(item.localAudioPath, { throwIfNoEntry: false })?.isFile()) return false;
     const completed = item.durationSec && item.transcribedSec === item.durationSec;
     if (completed && item.segments.length > 0 && item.stage === "ready") return false;
@@ -387,6 +388,11 @@ export class PipelineOrchestrator {
 
         if (signal.aborted) throw new Error("CANCELLED");
 
+        if (resolved.resolverStrategy === "wechat_preview") {
+          this.emitProgress(itemId, "awaiting_media", 100, "已保存视频号分享信息，等待补充音视频或字幕。");
+          this.bus.emit({ type: "done", itemId, stage: "awaiting_media" });
+          return;
+        }
         if (resolved.subtitleSegments && resolved.subtitleSegments.length > 0) {
           this.store.replaceSegments(itemId, resolved.subtitleSegments);
           this.store.updateMetadata(itemId, { transcriptSource: "subtitle" });

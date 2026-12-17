@@ -16,6 +16,7 @@ const STYLES: Record<ItemSource, { bg: string; color: string }> = {
   local: { bg: "rgba(22, 130, 108, 0.13)", color: "var(--status-success)" },
   xiaoyuzhou: { bg: "rgba(50, 168, 255, 0.14)", color: "#007AFF" },
   youtube: { bg: "rgba(255, 59, 48, 0.12)", color: "#D70015" },
+  wechat: { bg: "rgba(7, 153, 102, 0.13)", color: "var(--status-success)" },
   bilibili: { bg: "rgba(251, 114, 153, 0.15)", color: "#E0457B" },
   douyin: { bg: "rgba(110, 110, 115, 0.16)", color: "var(--text-primary)" },
   weibo: { bg: "rgba(230, 102, 22, 0.14)", color: "#C84B00" },

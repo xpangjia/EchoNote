@@ -1,7 +1,7 @@
 import type { ItemSource } from "./domain";
 
 export function acceptsLink(source: ItemSource) {
-  return source === "xiaoyuzhou" || source === "youtube" || source === "bilibili";
+  return source === "xiaoyuzhou" || source === "youtube" || source === "bilibili" || source === "wechat";
 }
 
 export const blockedPlatformHint =

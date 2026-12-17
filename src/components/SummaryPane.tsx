@@ -16,6 +16,7 @@ interface SummaryPaneProps {
   item: MediaItemDetail;
   onRegenerate: (preset: SummaryPresetId, instruction: string) => Promise<void | false>;
   onDeleteVersion: (summaryId: string) => Promise<void>;
+  renderPdfButton: (summaryId?: string) => ReactNode;
   onSeekToSec: (sec: number) => void;
   onToast: (msg: string) => void;
 }
@@ -85,6 +86,7 @@ export function SummaryPane({
   item,
   onRegenerate,
   onDeleteVersion,
+  renderPdfButton,
   onSeekToSec,
   onToast,
 }: SummaryPaneProps) {
@@ -183,7 +185,7 @@ export function SummaryPane({
             )}
           </div>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
               disabled={!hasTranscript}
@@ -197,6 +199,8 @@ export function SummaryPane({
               <SlidersHorizontal className="w-3.5 h-3.5" />
               {onConfigure ? "配置文字模型" : item.summaries.length ? "按需求重新生成" : "生成总结"}
             </button>
+
+            {hasTranscript && renderPdfButton(activeSummary?.id)}
 
             {activeSummary ? (
               <>

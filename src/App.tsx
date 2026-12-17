@@ -1,9 +1,12 @@
 import { useLayoutEffect, useCallback, useEffect, useState, useRef } from "react";
 import { AnimatePresence, MotionConfig, motion } from "motion/react";
 import { mediaConsent } from "../shared/local-media";
+import { isUserMedia } from "../shared/domain";
+import { detectPlatformHint } from "../shared/url-parser";
 import { connectionId, engineStatus } from "../shared/engines";
 import { Menu, Plus, Settings2 } from "lucide-react";
 import type {
+  ArchiveFolder,
   LibraryState,
   MediaItemDetail,
   MediaItemSummary,
@@ -32,6 +35,7 @@ import {
   triggerTranslation,
   cancelTranslation,
   clearAudioCache,
+  clearVideoCopy,
 } from "./lib/api";
 import { Sidebar, type LibraryView } from "./components/Sidebar";
 import { NewCaptureView } from "./components/NewCaptureView";
@@ -48,6 +52,7 @@ function resolveInitialTheme(): "light" | "dark" {
 export function App() {
   const [theme, setTheme] = useState<"light" | "dark">(resolveInitialTheme);
   const [items, setItems] = useState<MediaItemSummary[]>([]);
+  const [folders, setFolders] = useState<ArchiveFolder[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [activeDetail, setActiveDetail] = useState<MediaItemDetail | null>(null);
   const [libraryView, setLibraryView] = useState<LibraryView>("library");
@@ -90,7 +95,10 @@ export function App() {
     const request = ++listVersion.current;
     try {
       const list = await fetchItems(query.current);
-      if (request === listVersion.current) setItems(list);
+      if (request === listVersion.current) {
+        setItems(list.items);
+        setFolders(list.folders);
+      }
     } catch (err) {
       if (request === listVersion.current) showToast(err instanceof Error ? err.message : "资料库加载失败");
     }
@@ -222,7 +230,7 @@ export function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
-  function confirmLocalTranscription(): string | undefined {
+  function confirmLocalTranscription(scope = ""): string | undefined {
     if (!settings || voice.state === "missing" || voice.state === "unknown") {
       openSettingsDrawer("asr");
       return;
@@ -231,7 +239,7 @@ export function App() {
     if (consent) {
       const host = new URL(settings.asrBaseUrl).host;
       const message =
-        "将把音频片段和文件标题发送至 " +
+        scope + "将把音频片段和文件标题发送至 " +
         host +
         " 的 " +
         settings.asrModel +
@@ -252,7 +260,7 @@ export function App() {
         created = await importLocalMedia(payload, consent);
       } else {
         if (
-          settings?.cookiesBrowser &&
+          settings?.cookiesBrowser && ["youtube", "bilibili"].includes(detectPlatformHint(payload.input) ?? "") &&
           !window.confirm(
             "已选择 " +
               settings.cookiesBrowser +
@@ -269,7 +277,8 @@ export function App() {
       setActiveDetail(created);
       setCurrentAudioSec(0);
       if (created.platform === "local") showToast("字幕已保存到本机资料库");
-      if (created.platform === "local_media") showToast("音轨已保存到本机资料库");
+      if (created.platform === "local_media")
+        showToast(created.localVideoBytes ? "音轨和原视频副本已保存到本机资料库" : "音轨已保存到本机资料库");
     } finally {
       setSubmitting(false);
     }
@@ -277,8 +286,12 @@ export function App() {
 
   async function handleLibraryChange(item: MediaItemSummary, next: LibraryState) {
     try {
-      await updateLibraryState(item.id, next);
-      setActiveDetail((current) => (current?.id === item.id ? { ...current, libraryState: next } : current));
+      const { item: updated } = await updateLibraryState(item.id, next);
+      setActiveDetail((current) =>
+        current?.id === item.id
+          ? { ...current, libraryState: updated.libraryState, folderId: updated.folderId }
+          : current
+      );
       await refreshList();
       showToast(
         next === "archived"
@@ -341,6 +354,12 @@ export function App() {
       <div className="h-full flex overflow-hidden">
         <Sidebar
           items={items}
+          folders={folders}
+          onFoldersChanged={async (message) => {
+            await refreshList();
+            if (selectedId) await loadDetail(selectedId);
+            showToast(message);
+          }}
           selectedId={selectedId}
           searchQuery={searchQuery}
           onSearchChange={setSearchQuery}
@@ -411,6 +430,12 @@ export function App() {
                   await cancelTranslation(activeDetail.id, lang);
                   await loadDetail(activeDetail.id);
                 }}
+                cookiesBrowser={settings?.cookiesBrowser ?? ""}
+                onClearVideo={async () => {
+                  await clearVideoCopy(activeDetail.id);
+                  await loadDetail(activeDetail.id);
+                  showToast("已移除原视频副本，音轨和文稿已保留");
+                }}
                 onClearCache={async () => {
                   await clearAudioCache(activeDetail.id);
                   await loadDetail(activeDetail.id);
@@ -421,16 +446,24 @@ export function App() {
                   await cancelMediaItem(activeDetail.id);
                   await loadDetail(activeDetail.id);
                 }}
+                onAttachMedia={async (upload) => {
+                  const minutes = activeDetail.attachmentMaxMinutes;
+                  const consent = confirmLocalTranscription(minutes ? "转写前 " + minutes + " 分钟。" : "转写完整音频。");
+                  if (consent === undefined) return;
+                  await importLocalMedia({ ...upload, itemId: activeDetail.id }, consent);
+                  await Promise.all([loadDetail(activeDetail.id), refreshList()]);
+                  showToast("已补入音轨，保留原视频号链接");
+                }}
                 onAttachSubtitle={async (file) => {
                   await importSubtitle(file, activeDetail.id);
                   await Promise.all([loadDetail(activeDetail.id), refreshList()]);
                   showToast("已将字幕保存到原笔记");
                 }}
                 onRetryJob={async () => {
-                  const consent = activeDetail.platform === "local_media" ? confirmLocalTranscription() : "";
+                  const consent = isUserMedia(activeDetail) && activeDetail.hasAudio ? confirmLocalTranscription() : "";
                   if (consent === undefined) return;
                   if (
-                    activeDetail.platform !== "local_media" &&
+                    (activeDetail.platform === "youtube" || activeDetail.platform === "bilibili") &&
                     settings?.cookiesBrowser &&
                     !window.confirm(
                       "重试可能让下载工具读取 " + settings.cookiesBrowser + " 的 Cookie。确认继续吗？"
@@ -441,7 +474,7 @@ export function App() {
                   await loadDetail(activeDetail.id);
                 }}
                 onContinueFull={async () => {
-                  const consent = activeDetail.platform === "local_media" ? confirmLocalTranscription() : "";
+                  const consent = isUserMedia(activeDetail) ? confirmLocalTranscription() : "";
                   if (consent === undefined) return;
                   await continueFullItem(activeDetail.id, consent);
                   await loadDetail(activeDetail.id);

@@ -1,4 +1,6 @@
-import { realpathSync, statSync, unlinkSync } from "node:fs";
+import { lstatSync, realpathSync, statSync, unlinkSync } from "node:fs";
+import { videoExtensions } from "../../shared/local-media";
+import { MediaImportError } from "../services/local-media";
 import { basename, resolve } from "node:path";
 import { toolVersions } from "../services/tool-versions";
 import { createHash } from "node:crypto";
@@ -13,9 +15,11 @@ import { homedir } from "node:os";
 import {
   assertStageTransition,
   canRecoverWithSubtitles,
+  isUserMedia,
   maskApiKey,
   PLATFORM_REGISTRY,
   type AppSettings,
+  type ArchiveFolder,
   type CredentialMode,
   type JobStage,
   type LibraryState,
@@ -61,6 +65,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
 
 interface ItemRow {
   library_rank: number;
+  folder_id: string | null;
   transcript_revision: number;
   id: string;
   platform: ItemSource;
@@ -72,6 +77,7 @@ interface ItemRow {
   duration_sec: number | null;
   audio_url: string | null;
   local_audio_path: string | null;
+  local_video_ext: string | null;
   transcribed_sec: number | null;
   shownotes_html: string | null;
   source_language: string | null;
@@ -199,6 +205,11 @@ export class EchoNoteStore {
       CREATE INDEX IF NOT EXISTS idx_items_updated_at ON items(updated_at DESC);
       CREATE INDEX IF NOT EXISTS idx_items_source_url ON items(source_url);
 
+      CREATE TABLE IF NOT EXISTS archive_folders (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL COLLATE NOCASE UNIQUE
+      );
+
       CREATE TABLE IF NOT EXISTS import_failures (
         id INTEGER PRIMARY KEY,
         item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
@@ -270,6 +281,10 @@ export class EchoNoteStore {
         "ALTER TABLE items ADD COLUMN library_rank INTEGER NOT NULL DEFAULT 0 CHECK (library_rank >= -1)"
       );
     }
+    if (!cols.some((c) => c.name === "folder_id")) {
+      this.db.exec("ALTER TABLE items ADD COLUMN folder_id TEXT REFERENCES archive_folders(id) ON DELETE SET NULL");
+    }
+    if (!cols.some((c) => c.name === "local_video_ext")) this.db.exec("ALTER TABLE items ADD COLUMN local_video_ext TEXT");
     if (!cols.some((c) => c.name === "transcribed_sec")) {
       this.db.exec("ALTER TABLE items ADD COLUMN transcribed_sec INTEGER;");
     }
@@ -324,22 +339,48 @@ export class EchoNoteStore {
     return created;
   }
 
-  importLocalMedia(title: string, path: string, durationSec: number): MediaItemDetail {
+  importLocalMedia(
+    title: string, path: string, durationSec: number, video?: { path: string; ext: string }, attachTo?: string
+  ): MediaItemDetail {
     let createdDir: string | undefined;
+    const moved: string[] = [];
     try {
       return this.db.transaction(() => {
-        const { id } = this.createItem({ platform: "local_media", title, sourceUrl: "", externalId: null });
+        const original = attachTo === undefined ? null : this.getItemDetail(attachTo);
+        const conflict = () => new MediaImportError("RECOVERY_UNAVAILABLE", "这条笔记已更新，无法补入媒体。", 409);
+        if (attachTo !== undefined && (
+          !original || original.platform !== "wechat" || !canRecoverWithSubtitles(original) ||
+          original.localAudioPath || original.localVideoBytes || !/^[a-zA-Z0-9_-]+$/.test(original.id)
+        )) throw conflict();
+        const { id } = original ?? this.createItem({ platform: "local_media", title, sourceUrl: "", externalId: null });
         const dir = join(this.audioRoot, id);
-        mkdirSync(dir, { mode: 0o700 });
-        createdDir = dir;
+        if (original && lstatSync(dir, { throwIfNoEntry: false })) {
+          if (!lstatSync(dir).isDirectory() || realpathSync(dir) !== join(realpathSync(this.audioRoot), id)) {
+            throw conflict();
+          }
+        } else {
+          mkdirSync(dir, { mode: 0o700 });
+          createdDir = dir;
+        }
+        const move = (file: string, dest: string) => {
+          if (lstatSync(dest, { throwIfNoEntry: false })) throw conflict();
+          renameSync(file, dest);
+          moved.push(dest);
+        };
         const localAudioPath = join(dir, "audio.m4a");
-        renameSync(path, localAudioPath);
+        move(path, localAudioPath);
+        if (video) {
+          if (!videoExtensions.includes(video.ext)) throw conflict();
+          move(video.path, join(dir, "original" + video.ext));
+          this.db.query("UPDATE items SET local_video_ext=? WHERE id=?").run(video.ext, id);
+        }
         this.transitionStage(id, "resolving", 0, "本机音轨已保存，准备转写");
-        this.updateMetadata(id, { localAudioPath, durationSec });
+        this.updateMetadata(id, { localAudioPath, durationSec, resolverStrategy: original ? "wechat_preview" : undefined });
         return this.getItemDetail(id)!;
       })();
     } catch (err) {
       if (createdDir) rmSync(createdDir, { recursive: true, force: true });
+      else for (const file of moved) rmSync(file, { force: true });
       throw err;
     }
   }
@@ -404,17 +445,49 @@ export class EchoNoteStore {
     return row?.import_options ? JSON.parse(row.import_options) : null;
   }
 
-  setLibraryState(id: string, state: LibraryState): MediaItemSummary | null {
+  listFolders(): ArchiveFolder[] {
+    return this.db.query<ArchiveFolder, []>("SELECT id, name FROM archive_folders ORDER BY name").all();
+  }
+
+  createFolder(name: string, itemId?: string): ArchiveFolder | "duplicate" | null {
+    return this.db.transaction(() => {
+      if (itemId && !this.db.query("SELECT 1 FROM items WHERE id=?").get(itemId)) return null;
+      const id = crypto.randomUUID();
+      const created = this.db
+        .query("INSERT INTO archive_folders(id, name) VALUES (?, ?) ON CONFLICT(name) DO NOTHING")
+        .run(id, name);
+      if (!created.changes) return "duplicate" as const;
+      if (itemId) this.setLibraryState(itemId, "archived", id);
+      return { id, name };
+    })();
+  }
+
+  renameFolder(id: string, name: string): ArchiveFolder | "duplicate" | null {
+    const updated = this.db.query("UPDATE OR IGNORE archive_folders SET name=? WHERE id=?").run(name, id);
+    if (updated.changes) return { id, name };
+    return this.db.query("SELECT 1 FROM archive_folders WHERE id=?").get(id) ? "duplicate" : null;
+  }
+
+  deleteFolder(id: string): boolean {
+    return this.db.query("DELETE FROM archive_folders WHERE id=?").run(id).changes > 0;
+  }
+
+  setLibraryState(id: string, state: LibraryState, folderId?: string | null): MediaItemSummary | null {
     const row = this.db
-      .query<ItemRow, [LibraryState, string]>(
+      .query<ItemRow, [LibraryState, string, string | null, number]>(
         `UPDATE items SET library_rank = CASE
            WHEN ?1 = 'archived' THEN -1
            WHEN ?1 = 'active' THEN 0
            WHEN library_rank > 0 THEN library_rank
            ELSE (SELECT max(0, max(library_rank)) + 1 FROM items)
-         END WHERE id = ?2 RETURNING *`
+         END, folder_id = CASE
+           WHEN ?1 <> 'archived' THEN NULL
+           WHEN ?4 THEN folder_id
+           ELSE ?3
+         END WHERE id = ?2 AND (?3 IS NULL OR EXISTS (SELECT 1 FROM archive_folders WHERE id = ?3))
+         RETURNING *`
       )
-      .get(state, id);
+      .get(state, id, folderId ?? null, Number(folderId === undefined));
     return row ? this.toItemSummary(row) : null;
   }
 
@@ -464,9 +537,33 @@ export class EchoNoteStore {
     }
   }
 
+  private videoFile(id: string, ext: string | null) {
+    if (!ext || !videoExtensions.includes(ext) || !/^[a-zA-Z0-9_-]+$/.test(id)) return;
+    const filename = "original" + ext;
+    const path = join(this.audioRoot, id, filename);
+    const info = lstatSync(path, { throwIfNoEntry: false });
+    if (info?.isFile() && info.nlink === 1 && realpathSync(path) === join(realpathSync(this.audioRoot), id, filename))
+      return { path, size: info.size };
+  }
+
+  localVideo(id: string) {
+    const row = this.db.query<{ local_video_ext: string | null }, [string]>(
+      "SELECT local_video_ext FROM items WHERE id=?"
+    ).get(id);
+    return row && this.videoFile(id, row.local_video_ext);
+  }
+
+  clearVideoCopy(id: string) {
+    const video = this.localVideo(id);
+    if (!video) return false;
+    unlinkSync(video.path);
+    this.db.query("UPDATE items SET local_video_ext=NULL WHERE id=?").run(id);
+    return true;
+  }
+
   private canClearAudio(row: ItemRow) {
     if (
-      row.platform === "local_media" ||
+      isUserMedia({ platform: row.platform, resolverStrategy: row.resolver_strategy }) ||
       row.platform === "local" ||
       row.stage !== "ready" ||
       !row.local_audio_path ||
@@ -534,6 +631,7 @@ export class EchoNoteStore {
         )
         .all(id) as ImportFailure[],
       audioUrl: row.audio_url,
+      localVideoBytes: this.videoFile(id, row.local_video_ext)?.size,
       cachedAudioBytes: this.canClearAudio(row)
         ? statSync(row.local_audio_path!, { throwIfNoEntry: false })?.size
         : undefined,
@@ -542,6 +640,7 @@ export class EchoNoteStore {
       transcribedSec: row.transcribed_sec,
       shownotesHtml: row.shownotes_html,
       transcriptRevision: row.transcript_revision,
+      attachmentMaxMinutes: row.resolver_strategy === "wechat_preview" ? this.getImportOptions(id)?.maxMinutes : undefined,
       segments,
       translations,
       summaries,
@@ -983,6 +1082,7 @@ export class EchoNoteStore {
     return {
       id: row.id,
       libraryState: row.library_rank > 0 ? "pinned" : row.library_rank === -1 ? "archived" : "active",
+      folderId: row.folder_id,
       platform: row.platform,
       sourceUrl: row.source_url,
       externalId: row.external_id,

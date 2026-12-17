@@ -22,12 +22,39 @@ export interface RawWhisperUnit {
   text: string;
 }
 
+type RetryRange = { startMs: number; endMs: number };
+
 export class RepetitiveTranscriptError extends Error {
   readonly code = "ASR_REPETITIVE_TRANSCRIPT";
 
-  constructor() {
+  constructor(readonly retryRanges: RetryRange[] = []) {
     super("这段音频长时间只识别到重复的短句，已暂停转写。请确认音轨中有人声，或换用其他语音模型或字幕。");
   }
+}
+
+function denseLoops(units: RawWhisperUnit[], keys: string[]) {
+  const minRepeats = 8;
+  const maxIntervalMs = 2000;
+  const ranges: RetryRange[] = [];
+  let first = 0;
+  let previousEnd = -1;
+  for (const [i, unit] of units.entries()) {
+    if (keys[i] !== keys[i - 1]) first = i;
+    const count = i - first + 1;
+    if (!keys[i] || count < minRepeats) continue;
+    const startMs = units[first]!.startMs;
+    if (unit.endMs - startMs > count * maxIntervalMs) continue;
+    const last = ranges.at(-1);
+    const variantsOnly =
+      last &&
+      first > previousEnd + 1 &&
+      startMs - last.endMs <= (first - previousEnd) * maxIntervalMs &&
+      keys.slice(previousEnd + 1, first).every((k) => k === keys[previousEnd] || k === keys[first]);
+    if (last && (startMs <= last.endMs || variantsOnly)) last.endMs = Math.max(last.endMs, unit.endMs);
+    else ranges.push({ startMs, endMs: unit.endMs });
+    previousEnd = i;
+  }
+  return ranges;
 }
 
 export function cleanAndShiftWhisperUnits(units: RawWhisperUnit[], offsetMs: number): RawWhisperUnit[] {
@@ -35,11 +62,13 @@ export function cleanAndShiftWhisperUnits(units: RawWhisperUnit[], offsetMs: num
     .map((u) => ({ ...u, text: u.text.replace(/\s+/g, " ").trim() }))
     .filter(({ text }) => text && !HALLUCINATION_PATTERNS.some((re) => re.test(text)));
   const key = (text: string) => text.toLowerCase().replace(/[\p{P}\s]/gu, "");
-  const first = key(voiced[0]?.text ?? "");
-  const sparseWindowMs = Math.max(20_000, first.length * 1000);
+  const keys = voiced.map((u) => key(u.text));
+  const loops = denseLoops(voiced, keys);
+  if (loops.length) throw new RepetitiveTranscriptError(loops);
+  const sparseWindowMs = Math.max(20_000, (keys[0]?.length ?? 0) * 1000);
   if (
     voiced.length >= 3 &&
-    voiced.every((u) => key(u.text) === first) &&
+    keys.every((text) => text === keys[0]) &&
     voiced.filter((u) => u.endMs - u.startMs >= sparseWindowMs).length >= 3
   ) {
     throw new RepetitiveTranscriptError();
@@ -50,7 +79,7 @@ export function cleanAndShiftWhisperUnits(units: RawWhisperUnit[], offsetMs: num
     const prev = voiced[i - 1];
     if (prev && u.text === prev.text && u.startMs - prev.endMs < 2000) {
       const duration = u.endMs - u.startMs;
-      if (u.startMs < prev.endMs || duration <= 0 || (duration <= 1000 && key(u.text).length >= 10)) continue;
+      if (u.startMs < prev.endMs || duration <= 0 || (duration <= 1000 && keys[i]!.length >= 10)) continue;
     }
     cleaned.push({
       startMs: Math.max(0, Math.round(u.startMs + offsetMs)),
@@ -273,7 +302,7 @@ export function shortSample(encoded: string): Buffer | undefined {
     buf.readUInt16LE(34) !== 16
   )
     return;
-  for (let i = 36; i + 8 <= buf.length; ) {
+  for (let i = 36; i + 8 <= buf.length;) {
     const size = buf.readUInt32LE(i + 4);
     if (buf.toString("ascii", i, i + 4) === "data") {
       if (size < 32000 || size > 320000 || size % 2 || i + size + 8 > buf.length) return;
@@ -337,6 +366,35 @@ export interface TranscribeOptions {
   }) => void;
 }
 
+async function recoverLocalLoop(
+  units: RawWhisperUnit[],
+  range: RetryRange,
+  chunkPath: string,
+  modelPath: string,
+  signal?: AbortSignal
+) {
+  const { startMs, endMs } = range;
+  if (endMs <= startMs) throw new RepetitiveTranscriptError();
+  const wav = chunkPath + ".retry.wav";
+  await extractAudioChunk(chunkPath, startMs / 1000, (endMs - startMs) / 1000, wav, "wav", signal);
+  const retry = await transcribeChunkLocalWhisper(
+    wav,
+    modelPath,
+    wav,
+    "请使用简体中文标点与准确的英文专有名词。",
+    signal
+  );
+  const repaired = cleanAndShiftWhisperUnits(retry, startMs)
+    .filter((u) => u.startMs < endMs)
+    .map((u) => ({ ...u, endMs: Math.min(u.endMs, endMs) }));
+  if (!repaired.length) throw new RepetitiveTranscriptError();
+  return [
+    ...units.filter((u) => u.endMs <= startMs),
+    ...repaired,
+    ...units.filter((u) => u.startMs >= endMs),
+  ];
+}
+
 export async function transcribeAudioInChunks(options: TranscribeOptions): Promise<{
   transcriptSource: TranscriptSource;
   detectedLanguage: string;
@@ -394,7 +452,18 @@ export async function transcribeAudioInChunks(options: TranscribeOptions): Promi
           )
         : await transcribeChunkOpenAiApi(chunkPath, settings, promptHint, chunk.lenSec, signal);
 
-      const shifted = cleanAndShiftWhisperUnits(rawUnits, chunk.startSec * 1000);
+      const offset = chunk.startSec * 1000;
+      let shifted: RawWhisperUnit[];
+      try {
+        shifted = cleanAndShiftWhisperUnits(rawUnits, offset);
+      } catch (err) {
+        if (!isLocal || !(err instanceof RepetitiveTranscriptError) || !err.retryRanges.length) throw err;
+        let repaired = rawUnits;
+        for (const range of err.retryRanges) {
+          repaired = await recoverLocalLoop(repaired, range, chunkPath, settings.whisperModelPath, signal);
+        }
+        shifted = cleanAndShiftWhisperUnits(repaired, offset);
+      }
       const merged = mergeCompactSegments(shifted, 24_000, 190, true).map(({ startMs, endMs, text }) => ({
         startMs,
         endMs,

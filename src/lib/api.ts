@@ -1,7 +1,10 @@
 import type { EngineTask } from "../../shared/engines";
+import type { DownloadKind } from "../../shared/download";
+import type { PdfSelection } from "../../shared/pdf";
 import type { ModelProbeResult } from "../../shared/domain";
 import type {
   AppSettings,
+  ArchiveFolder,
   LibraryState,
   MediaItemDetail,
   MediaItemSummary,
@@ -46,10 +49,51 @@ export function proxyCoverUrl(coverUrl: string | null | undefined): string | nul
   return `/api/proxy/image?url=${encodeURIComponent(coverUrl)}`;
 }
 
-export async function fetchItems(q?: string): Promise<MediaItemSummary[]> {
+export async function downloadPdf(itemId: string, selection: PdfSelection, signal: AbortSignal) {
+  const res = await fetch(`/api/items/${itemId}/export/pdf`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-EchoNote-Revision": confirmedRevision },
+    body: JSON.stringify(selection),
+    signal,
+  });
+  if (!res.ok || !res.headers.get("Content-Type")?.startsWith("application/pdf")) {
+    const data = await res.json().catch(() => null);
+    throw new Error(data?.error?.message || "未能生成 PDF，请重试。");
+  }
+  const file = await res.blob();
+  signal.throwIfAborted();
+  if (!file.size) throw new Error("导出的 PDF 为空，请重试。");
+  const link = document.createElement("a");
+  const name = res.headers.get("Content-Disposition")?.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
+  link.download = name ? decodeURIComponent(name) : "EchoNote.pdf";
+  link.href = URL.createObjectURL(file);
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(link.href), 60_000);
+}
+
+export function fetchItems(q?: string) {
   const suffix = q?.trim() ? `?q=${encodeURIComponent(q.trim())}` : "";
-  const data = await requestJson<{ items: MediaItemSummary[] }>(`/api/items${suffix}`);
-  return data.items;
+  return requestJson<{ items: MediaItemSummary[]; folders: ArchiveFolder[] }>(`/api/items${suffix}`);
+}
+
+export function createFolder(name: string, itemId?: string) {
+  return requestJson<{ folder: ArchiveFolder }>("/api/folders", {
+    method: "POST",
+    body: JSON.stringify({ name, itemId }),
+  });
+}
+
+export function renameFolder(id: string, name: string) {
+  return requestJson<{ folder: ArchiveFolder }>(`/api/folders/${id}`, {
+    method: "PATCH",
+    body: JSON.stringify({ name }),
+  });
+}
+
+export function deleteFolder(id: string) {
+  return requestJson<{ ok: boolean }>(`/api/folders/${id}`, { method: "DELETE" });
 }
 
 export async function fetchItemDetail(id: string): Promise<MediaItemDetail> {
@@ -69,17 +113,22 @@ export interface CaptureOptions {
 
 export interface MediaUpload {
   file: File;
+  keepVideo?: boolean;
+  itemId?: string;
   signal: AbortSignal;
   onProgress: (percent: number) => void;
 }
 
 export type CapturePayload = CaptureOptions | File | MediaUpload;
 
-export function importLocalMedia({ file, signal, onProgress }: MediaUpload, consent: string) {
+export function importLocalMedia({ file, signal, onProgress, keepVideo, itemId }: MediaUpload, consent: string) {
   return new Promise<MediaItemDetail>((resolve, reject) => {
     signal.throwIfAborted();
     const request = new XMLHttpRequest();
-    request.open("POST", "/api/local-media?name=" + encodeURIComponent(file.name));
+    const query = new URLSearchParams({ name: file.name });
+    if (itemId) query.set("itemId", itemId);
+    request.open("POST", "/api/local-media?" + query);
+    if (keepVideo) request.setRequestHeader("X-EchoNote-Keep-Video", "1");
     request.setRequestHeader("X-EchoNote-Revision", confirmedRevision);
     request.responseType = "json";
     request.setRequestHeader("Content-Type", "application/octet-stream");
@@ -117,10 +166,10 @@ export async function createMediaItem(payload: CaptureOptions): Promise<MediaIte
   return data.item;
 }
 
-export async function updateLibraryState(id: string, libraryState: LibraryState): Promise<void> {
-  await requestJson<{ item: MediaItemSummary }>(`/api/items/${id}/library`, {
+export function updateLibraryState(id: string, libraryState: LibraryState, folderId?: string | null) {
+  return requestJson<{ item: MediaItemSummary }>(`/api/items/${id}/library`, {
     method: "PATCH",
-    body: JSON.stringify({ libraryState }),
+    body: JSON.stringify({ libraryState, folderId }),
   });
 }
 
@@ -245,6 +294,18 @@ export function fetchTranslationVersion(id: string, lang: TargetLanguage, versio
     "/api/items/" + id + "/translations/" + lang + "/versions/" + version
   );
 }
+export function prepareDownload(id: string, kind: DownloadKind, browser: string, signal: AbortSignal) {
+  return requestJson<{ url: string }>("/api/items/" + id + "/download/" + kind, {
+    method: "POST",
+    signal,
+    headers: browser ? { "X-EchoNote-Browser": browser } : {},
+  });
+}
+
+export function clearVideoCopy(id: string) {
+  return requestJson<{ ok: boolean }>("/api/items/" + id + "/video-cache", { method: "DELETE" });
+}
+
 export function clearAudioCache(id: string) {
   return requestJson("/api/items/" + id + "/audio-cache", { method: "DELETE" });
 }

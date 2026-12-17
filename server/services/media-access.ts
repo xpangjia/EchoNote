@@ -1,7 +1,10 @@
 import { renameSync, rmSync } from "node:fs";
 import type { ItemSource } from "../../shared/domain";
 
+export const wechatMediaHosts = ["finder.video.qq.com", "findermp.video.qq.com"];
+
 const hosts: Record<ItemSource, string[]> = {
+  wechat: wechatMediaHosts,
   local: [],
   local_media: [],
   youtube: ["googlevideo.com"],

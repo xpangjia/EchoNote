@@ -62,6 +62,7 @@ export function NewCaptureView({
   const [error, setError] = useState<string | null>(null);
   const filePicker = useRef<HTMLInputElement>(null);
   const mediaPicker = useRef<HTMLInputElement>(null);
+  const [keepVideo, setKeepVideo] = useState(false);
   const mediaUpload = useRef<AbortController | null>(null);
   const [progress, setProgress] = useState<number | null>(null);
   useEffect(() => () => mediaUpload.current?.abort(), []);
@@ -73,6 +74,7 @@ export function NewCaptureView({
         ? "translation"
         : null;
   const unsupported = parsed?.ok && !acceptsLink(parsed.value.platform);
+  const wechat = parsed?.ok && parsed.value.platform === "wechat";
   const issue = error || (unsupported ? blockedPlatformHint : parsed && !parsed.ok ? parsed.message : null);
 
   async function submit(payload: CapturePayload) {
@@ -95,7 +97,7 @@ export function NewCaptureView({
     mediaUpload.current = controller;
     setProgress(0);
     try {
-      await submit({ file, signal: controller.signal, onProgress: setProgress });
+      await submit({ file, keepVideo, signal: controller.signal, onProgress: setProgress });
     } finally {
       mediaUpload.current = null;
       setProgress(null);
@@ -194,7 +196,7 @@ export function NewCaptureView({
                       ? "设置翻译模型"
                       : modelMissing
                         ? "设置文字模型"
-                        : "获取文稿"}
+                        : wechat ? "导入视频号" : "获取文稿"}
                     <ArrowRight className="w-4 h-4" />
                   </>
                 )}
@@ -203,6 +205,11 @@ export function NewCaptureView({
             {issue && (
               <p role="alert" className="text-[13px]" style={{ color: "var(--status-danger)" }}>
                 {issue}
+              </p>
+            )}
+            {wechat && !issue && (
+              <p className="text-[13px]" style={secondary}>
+                仅限微信内观看时，先保存标题、作者和简介。你可以在同一条笔记里补入音视频、字幕或带时间戳的文稿。
               </p>
             )}
             <div className="flex items-center gap-1.5 flex-wrap">
@@ -358,8 +365,13 @@ export function NewCaptureView({
               </button>
             </div>
           )}
+          <label className="inline-flex items-center gap-1.5 cursor-pointer mb-2">
+            <input type="checkbox" disabled={submitting} checked={keepVideo}
+              onChange={(e) => setKeepVideo(e.target.checked)} />
+            保留原视频副本，供日后下载（额外占用本机空间）
+          </label>
           <p className="text-[12px] leading-relaxed mb-1">
-            MP3、WAV、MP4、MOV 等音视频{mediaLimits}。仅保留首条音轨并转写全文。
+            MP3、WAV、MP4、MOV 等音视频{mediaLimits}。提取并转写首条音轨。
             {needsSetup(voice)
               ? "请先配置语音转写。"
               : voice.remote

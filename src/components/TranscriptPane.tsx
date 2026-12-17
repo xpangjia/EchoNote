@@ -29,6 +29,7 @@ interface TranscriptPaneProps extends Pick<EngineGuidance, "translator" | "openS
   onContinueFull: () => Promise<void>;
   onGenerateTranslation: (lang: TargetLanguage, regenerate?: boolean) => Promise<void>;
   onCancelTranslation: (lang: TargetLanguage) => Promise<void>;
+  onExportPdf: (mode: ReadingMode, lang: TargetLanguage) => void;
   onToast: (msg: string) => void;
 }
 
@@ -50,6 +51,7 @@ export function TranscriptPane({
   openSettings,
   onGenerateTranslation,
   onCancelTranslation,
+  onExportPdf,
 }: TranscriptPaneProps) {
   const [mode, setMode] = useState<ReadingMode>("source");
   const [language, setLanguage] = useState<TargetLanguage>();
@@ -217,6 +219,7 @@ export function TranscriptPane({
             itemId={item.id}
             mode={mode}
             lang={lang}
+            onPdf={() => onExportPdf(mode, lang)}
             onCopy={async () => {
               try {
                 await navigator.clipboard.writeText(renderRows(rows, mode, "text"));
@@ -413,11 +416,13 @@ function ExportOptions({
   mode,
   lang,
   onCopy,
+  onPdf,
 }: {
   itemId: string;
   mode: ReadingMode;
   lang: TargetLanguage;
   onCopy: () => Promise<void>;
+  onPdf: () => void;
 }) {
   const [open, setOpen] = useState(false);
   const root = useRef<HTMLDivElement>(null);
@@ -469,6 +474,19 @@ function ExportOptions({
           aria-label="导出选项"
           className="absolute right-0 top-full mt-2 p-1.5 w-[198px] max-h-[50dvh] overflow-y-auto rounded-xl shadow-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
         >
+          <button
+            type="button"
+            aria-haspopup="dialog"
+            className={action + " text-[var(--accent)] font-medium"}
+            onClick={() => {
+              close();
+              onPdf();
+            }}
+          >
+            <Download size={15} aria-hidden />
+            导出 PDF
+          </button>
+          <div className="my-1 border-t border-[var(--border-hairline)]" />
           <p className="text-xs px-3 pt-2 pb-1 text-[var(--text-secondary)]">
             {readingModes[mode]} · 全部段落
           </p>

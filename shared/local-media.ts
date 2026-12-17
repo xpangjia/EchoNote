@@ -15,6 +15,7 @@ export const mediaContainers: Record<string, string> = {
   ".mkv": "matroska",
 };
 export const mediaExtensions = Object.keys(mediaContainers);
+export const videoExtensions = [".mp4", ".mov", ".mkv", ".webm"];
 export const maxMediaBytes = 512 * 1024 * 1024;
 export const maxMediaSeconds = 6 * 60 * 60;
 export const mediaLimits =

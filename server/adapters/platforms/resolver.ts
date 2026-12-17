@@ -1,4 +1,6 @@
-import { fetchMedia, storeMedia } from "../../services/media-access";
+import { fetchMedia, storeMedia, trustedAddress, wechatMediaHosts } from "../../services/media-access";
+import { parseMediaUrl } from "../../../shared/url-parser";
+import { z } from "zod";
 import { existsSync, renameSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { Platform, ResolverStrategyId, TargetLanguage, TranscriptSegment } from "../../../shared/domain";
@@ -304,6 +306,63 @@ export function detectLanguageFromText(sample: string): string {
   return "en";
 }
 
+const wechatPreview = z.object({
+  errCode: z.literal(0),
+  data: z.object({
+    authorInfo: z.object({ nickname: z.string().optional() }).optional(),
+    feedInfo: z.object({
+      description: z.string().nullish(),
+      coverUrl: z.string().nullish(),
+      videoUrl: z.string().nullish(),
+    }),
+  }),
+});
+
+function wechatMediaUrl(value: string | null | undefined) {
+  if (!value || !URL.canParse(value)) return null;
+  const url = new URL(value);
+  return trustedAddress(url, wechatMediaHosts) ? url.href : null;
+}
+
+async function resolveWechat(url: string, signal?: AbortSignal): Promise<ResolvedMedia> {
+  const source = parseMediaUrl(url);
+  if (!source.ok || source.value.platform !== "wechat" || !source.value.externalId)
+    throw new MediaResolveError("INVALID_URL", "请使用微信视频号分享链接。");
+  const shortUri = source.value.externalId;
+  const origin = "https://channels.weixin.qq.com";
+  const response = await fetch(origin + "/finder-preview/api/feed/get_feed_info", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Origin: origin,
+      Referer: origin + "/finder-preview/pages/sph?id=" + shortUri,
+    },
+    body: JSON.stringify({ baseReq: { generalToken: "" }, shortUri }),
+    redirect: "error",
+    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15000)]) : AbortSignal.timeout(15000),
+  }).catch(() => null);
+  signal?.throwIfAborted();
+  const parsed = wechatPreview.safeParse(response?.ok ? await response.json().catch(() => null) : null);
+  if (!parsed.success)
+    throw new MediaResolveError("WECHAT_PREVIEW_UNAVAILABLE", "视频号分享页不可用，请在微信中确认链接是否有效。", "读取分享页");
+  const { authorInfo, feedInfo } = parsed.data.data;
+  const description = feedInfo.description?.trim() ?? "";
+  const author = authorInfo?.nickname?.trim() ?? "";
+  const coverUrl = wechatMediaUrl(feedInfo.coverUrl);
+  const media = wechatMediaUrl(feedInfo.videoUrl);
+  const video = media && media !== coverUrl ? media : null;
+  if (!description && !author && !coverUrl && !video)
+    throw new MediaResolveError("WECHAT_PREVIEW_UNAVAILABLE", "分享页没有公开内容，请在微信中确认链接。", "读取分享页");
+  return {
+    platform: "wechat",
+    resolverStrategy: video ? "wechat_video" : "wechat_preview",
+    title: description.split(/\r?\n/, 1)[0]?.slice(0, 100) || "视频号 · " + (author || shortUri),
+    author, coverUrl, audioUrl: video, durationSec: null,
+    shownotesHtml: description ? escapePlainTextToHtml(description) : null,
+    sourceLanguage: null, subtitleSegments: null,
+  };
+}
+
 async function resolveXiaoyuzhou(url: string, signal?: AbortSignal): Promise<ResolvedMedia> {
   const res = await fetch(url, {
     redirect: "error",
@@ -443,6 +502,7 @@ const ytDlpSteps = {
   resolve: "读取视频信息",
   subtitle: "获取字幕",
   download: "下载音轨",
+  video: "下载视频",
 };
 
 type SubtitleFormat = { url: string; ext: string } | { data: string; ext: "srt" | "vtt" };
@@ -481,7 +541,7 @@ function originalSubtitle(info: CaptionInfo): SubtitleTrack | undefined {
   }
 }
 
-async function runYtDlp(
+export async function runYtDlp(
   platform: Platform,
   action: keyof typeof ytDlpSteps,
   extraArgs: string[],
@@ -711,6 +771,15 @@ async function resolveViaYtDlp(
   };
 }
 
+export function directMediaHeaders(platform: "xiaoyuzhou" | "douyin" | "weibo" | "wechat"): Record<string, string> {
+  switch (platform) {
+    case "xiaoyuzhou": return { "User-Agent": BROWSER_UA };
+    case "wechat": return { "User-Agent": BROWSER_UA, Referer: "https://channels.weixin.qq.com/" };
+    case "douyin": return { "User-Agent": DOUYIN_APP_UA };
+    case "weibo": return { "User-Agent": WEIBO_PC_UA, Referer: "https://weibo.com/" };
+  }
+}
+
 export async function downloadAudioToLocal(
   platform: Platform,
   sourceUrl: string,
@@ -724,7 +793,7 @@ export async function downloadAudioToLocal(
   if (existsSync(targetPath)) return targetPath;
 
   if (platform === "xiaoyuzhou" && audioUrl) {
-    const res = await fetchMedia(platform, audioUrl, { headers: { "User-Agent": BROWSER_UA }, signal });
+    const res = await fetchMedia(platform, audioUrl, { headers: directMediaHeaders(platform), signal });
     if (!res.ok) {
       throw new MediaResolveError("AUDIO_DOWNLOAD_FAILED", `音频下载失败（HTTP ${res.status}）。`);
     }
@@ -732,13 +801,9 @@ export async function downloadAudioToLocal(
     return targetPath;
   }
 
-  if ((platform === "douyin" || platform === "weibo") && audioUrl) {
+  if ((platform === "douyin" || platform === "weibo" || platform === "wechat") && audioUrl) {
     const rawMediaPath = join(workDir, `${platform}_raw.mp4`);
-    const headers: Record<string, string> =
-      platform === "douyin"
-        ? { "User-Agent": DOUYIN_APP_UA }
-        : { "User-Agent": WEIBO_PC_UA, Referer: "https://weibo.com/" };
-    const res = await fetchMedia(platform, audioUrl, { headers, signal });
+    const res = await fetchMedia(platform, audioUrl, { headers: directMediaHeaders(platform), signal });
     if (platform === "douyin") throwIfDouyinDenied(res, "下载媒体");
     if (!res.ok) {
       throw new MediaResolveError("AUDIO_DOWNLOAD_FAILED", `媒体流下载失败（HTTP ${res.status}）。`);
@@ -806,6 +871,7 @@ type ResolverFn = (
 ) => Promise<ResolvedMedia>;
 
 const PLATFORM_RESOLVERS: Record<Platform, ResolverFn> = {
+  wechat: (url, _workDir, _cookies, signal) => resolveWechat(url, signal),
   xiaoyuzhou: (url, _workDir, _cookies, signal) => resolveXiaoyuzhou(url, signal),
   youtube: (url, workDir, cookies, signal) => resolveViaYtDlp("youtube", url, workDir, cookies, signal),
   bilibili: (url, workDir, cookies, signal) => resolveViaYtDlp("bilibili", url, workDir, cookies, signal),

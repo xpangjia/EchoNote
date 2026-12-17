@@ -6,6 +6,8 @@ import {
   AudioWaveform,
   ChevronRight,
   Ellipsis,
+  Folder,
+  FolderInput,
   Library,
   Moon,
   Pin,
@@ -20,10 +22,12 @@ import {
 import {
   ACTIVE_STAGES,
   formatDurationSec,
+  type ArchiveFolder,
   type LibraryState,
   type MediaItemSummary,
 } from "../../shared/domain";
-import { proxyCoverUrl } from "../lib/api";
+import { deleteFolder, proxyCoverUrl } from "../lib/api";
+import { ArchiveFilter, FolderDialog, type FolderAction } from "./ArchiveFolders";
 import { version } from "../../package.json";
 import { DeleteDialog } from "./DeleteDialog";
 import { PlatformBadge } from "./PlatformBadge";
@@ -32,6 +36,8 @@ export type LibraryView = "library" | "archived";
 
 interface SidebarProps {
   items: MediaItemSummary[];
+  folders: ArchiveFolder[];
+  onFoldersChanged: (message: string) => Promise<void>;
   selectedId: string | null;
   searchQuery: string;
   onSearchChange: (q: string) => void;
@@ -50,6 +56,8 @@ interface SidebarProps {
 
 export function Sidebar({
   items,
+  folders,
+  onFoldersChanged,
   selectedId,
   searchQuery,
   onSearchChange,
@@ -65,7 +73,13 @@ export function Sidebar({
   mobileOpen,
   onCloseMobile,
 }: SidebarProps) {
-  const [popup, setPopup] = useState<(NoteTarget & { kind: "actions" | "delete" }) | null>(null);
+  const [popup, setPopup] = useState<
+    | (NoteTarget & { kind: "actions" | "delete" })
+    | FolderAction
+    | { kind: "deleteFolder"; folder: ArchiveFolder }
+    | null
+  >(null);
+  const [folderFilter, setFolderFilter] = useState("");
   const [pending, setPending] = useState(false);
   const moved = useRef<HTMLButtonElement | null>(null);
   useLayoutEffect(() => {
@@ -80,6 +94,12 @@ export function Sidebar({
     library: items.filter((item) => item.libraryState !== "archived"),
     archived: items.filter((item) => item.libraryState === "archived"),
   };
+  const folderNames = new Map(folders.map((folder) => [folder.id, folder.name]));
+  const selected = folderFilter === "unfiled" || folderNames.has(folderFilter) ? folderFilter : "";
+  const visible =
+    view === "archived" && selected
+      ? groups.archived.filter((item) => (item.folderId ?? "unfiled") === selected)
+      : groups[view];
 
   const content = (
     <div
@@ -186,7 +206,10 @@ export function Sidebar({
                 color: selected ? "var(--text-primary)" : "var(--text-secondary)",
                 boxShadow: selected ? "var(--shadow-card)" : "none",
               }}
-              onClick={() => onViewChange(scope)}
+              onClick={() => {
+                setFolderFilter("");
+                onViewChange(scope);
+              }}
             >
               {scope === "library" ? <Library size={14} /> : <Archive size={14} />}
               {scope === "library" ? "资料库" : "已归档"}
@@ -198,17 +221,23 @@ export function Sidebar({
         })}
       </div>
 
-      <div key={view} className="flex-1 min-h-0 overflow-y-auto px-2.5 pb-4 space-y-1">
-        {groups[view].length === 0 ? (
+      {view === "archived" && (
+        <ArchiveFilter folders={folders} selected={selected} onSelect={setFolderFilter} onEdit={setPopup} />
+      )}
+
+      <div key={view + selected} className="flex-1 min-h-0 overflow-y-auto px-2.5 pb-4 space-y-1">
+        {visible.length === 0 ? (
           <div className="px-3 py-10 text-center text-[13px] text-[var(--text-secondary)]">
             {searchQuery
               ? "没有匹配的笔记"
-              : view === "archived"
-                ? "归档的笔记会保留在这里"
-                : "打开示例或导入字幕，即可开始"}
+              : view === "archived" && selected
+                ? "这个文件夹里还没有笔记"
+                : view === "archived"
+                  ? "归档的笔记会保留在这里"
+                  : "打开示例或导入字幕，即可开始"}
           </div>
         ) : (
-          groups[view].map((item) => {
+          visible.map((item) => {
             const active = item.id === selectedId;
             const running = ACTIVE_STAGES.has(item.stage);
             const pinned = item.libraryState === "pinned";
@@ -265,12 +294,20 @@ export function Sidebar({
                         <span className="font-medium tabular-nums text-[var(--accent)]">
                           {item.progressPercent}%
                         </span>
+                      ) : item.stage === "awaiting_media" ? (
+                        <span className="font-medium text-[var(--status-warning)]">待补充</span>
                       ) : item.stage === "failed" ? (
                         <span className="font-medium text-[var(--status-danger)]">失败</span>
                       ) : item.summaryCount > 0 ? (
                         <span>{item.summaryCount}版总结</span>
                       ) : null}
                     </span>
+                    {item.folderId && !selected && (
+                      <span className="mt-1 flex items-center gap-1 text-[11px] text-[var(--text-secondary)]">
+                        <Folder size={12} className="shrink-0" />
+                        <span className="truncate">{folderNames.get(item.folderId)}</span>
+                      </span>
+                    )}
                   </span>
                 </button>
                 <button
@@ -344,6 +381,10 @@ export function Sidebar({
           item={popup.item}
           trigger={popup.trigger}
           onDismiss={dismiss}
+          onMove={() => {
+            popup.trigger.focus({ preventScroll: true });
+            setPopup({ kind: "move", item: popup.item });
+          }}
           onDelete={() => {
             popup.trigger.focus({ preventScroll: true });
             setPopup({ ...popup, kind: "delete" });
@@ -361,9 +402,33 @@ export function Sidebar({
         <DeleteDialog
           heading="删除这条笔记？"
           title={popup.item.title}
-          description="文稿、译文、总结和缓存音轨将一并删除，无法撤销。原始文件和已导出的内容会保留。"
+          description="文稿、译文、总结、音轨和已保留的视频副本将一并删除，无法撤销。原始文件和已导出的内容会保留。"
           onDelete={() => onDeleteItem(popup.item.id)}
           onDismiss={dismiss}
+        />
+      )}
+      {popup?.kind === "deleteFolder" && (
+        <DeleteDialog
+          heading="删除这个文件夹？"
+          title={popup.folder.name}
+          description="文件夹中的笔记会移到已归档的「未分类」，所有内容都会保留。"
+          onDelete={async () => {
+            await deleteFolder(popup.folder.id);
+            setFolderFilter("unfiled");
+            await onFoldersChanged("已删除文件夹，笔记仍在归档");
+          }}
+          onDismiss={dismiss}
+        />
+      )}
+      {(popup?.kind === "create" || popup?.kind === "move" || popup?.kind === "rename") && (
+        <FolderDialog
+          action={popup}
+          folders={folders}
+          onDismiss={dismiss}
+          onSaved={async (message, id) => {
+            await onFoldersChanged(message);
+            if (id) setFolderFilter(id);
+          }}
         />
       )}
     </>
@@ -379,10 +444,12 @@ function ItemMenu({
   item,
   trigger,
   onChange,
+  onMove,
   onDismiss,
   onDelete,
 }: NoteTarget & {
   onChange: (state: LibraryState) => void;
+  onMove: () => void;
   onDismiss: () => void;
   onDelete: () => void;
 }) {
@@ -457,6 +524,10 @@ function ItemMenu({
           {pinned ? "取消置顶" : "置顶"}
         </button>
       )}
+      <button type="button" role="menuitem" className={action} onClick={onMove}>
+        <FolderInput size={16} />
+        {archived ? "移动到文件夹" : "归档到文件夹"}
+      </button>
       <button
         type="button"
         role="menuitem"

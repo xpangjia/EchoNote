@@ -15,6 +15,18 @@ interface PlatformMatcher {
 
 const MATCHERS: readonly PlatformMatcher[] = [
   {
+    platform: "wechat",
+    match(url) {
+      const code = url.hostname === "weixin.qq.com"
+        ? url.pathname.match(/^\/sph\/([A-Za-z0-9_-]+)\/?$/)?.[1]
+        : url.hostname === "channels.weixin.qq.com" && url.pathname === "/finder-preview/pages/sph"
+          ? url.searchParams.get("id")
+          : null;
+      if (!code || !/^[A-Za-z0-9_-]{1,128}$/.test(code)) return null;
+      return { normalizedUrl: "https://weixin.qq.com/sph/" + code, externalId: code };
+    },
+  },
+  {
     platform: "xiaoyuzhou",
     match: (url) => {
       const host = url.hostname.toLowerCase();
@@ -200,7 +212,7 @@ export function parseMediaUrl(rawInput: string): UrlParseResult {
     return {
       ok: false,
       code: "EMPTY_INPUT",
-      message: "请粘贴小宇宙、YouTube、B站、抖音或微博链接。",
+      message: "请粘贴小宇宙、YouTube、B 站或微信视频号链接。",
     };
   }
 
@@ -255,7 +267,7 @@ export function parseMediaUrl(rawInput: string): UrlParseResult {
   return {
     ok: false,
     code: "UNSUPPORTED_PLATFORM",
-    message: "暂不支持该链接。请粘贴小宇宙单集、YouTube、B站、抖音或微博视频/帖子链接。",
+    message: "暂不支持该链接。请粘贴小宇宙单集、YouTube、B 站或微信视频号分享链接。",
   };
 }
 

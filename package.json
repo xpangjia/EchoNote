@@ -1,6 +1,6 @@
 {
   "name": "echonote",
-  "version": "1.0.0",
+  "version": "1.2.0",
   "private": true,
   "license": "MIT",
   "type": "module",
@@ -20,6 +20,7 @@
     "library": "bun scripts/library.ts",
     "test:reader": "bun run build:preview && bun tests/reader-e2e.ts",
     "test:site": "bash tests/site.sh",
+    "test:pdf": "bun run build:preview && bun tests/pdf-e2e.ts",
     "test:library": "bun run build:preview && bun tests/library-e2e.ts",
     "release:check": "bun scripts/attributions.ts --check && bun scripts/release.ts --check",
     "release:pack": "bun scripts/attributions.ts --check && bun scripts/release.ts --pack",
@@ -29,7 +30,9 @@
   "dependencies": {
     "hono": "^4.7.10",
     "lucide-react": "^0.511.0",
+    "micromark-util-decode-string": "^2.0.1",
     "motion": "^12.12.1",
+    "playwright-core": "^1.66.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "react-markdown": "^10.1.0",
@@ -42,7 +45,6 @@
     "@types/react": "^19.1.2",
     "@types/react-dom": "^19.1.2",
     "@vitejs/plugin-react": "^4.5.0",
-    "playwright-core": "^1.66.0",
     "tailwindcss": "^4.1.7",
     "typescript": "^5.8.3",
     "vite": "^6.3.5"

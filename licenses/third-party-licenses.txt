@@ -1,6 +1,6 @@
 EchoNote · 第三方许可与版权声明
 
-运行依赖 113 项，另有开发和构建依赖 75 项。
+运行依赖 114 项，另有开发和构建依赖 74 项。
 根据 bun.lock 的 dependencies 和已锁定的 peerDependencies 递归收录各包根目录的许可与声明。相同文本合并列出来源。
 仅通过 optionalDependencies 引入的包和平台专用工具请查阅 licenses/dependencies.md。外部程序、模型见 THIRD_PARTY_NOTICES.md。
 使用 bun install --frozen-lockfile 安装后运行 bun scripts/attributions.ts 重新生成。

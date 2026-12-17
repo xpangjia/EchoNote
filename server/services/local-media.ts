@@ -6,6 +6,7 @@ import {
   mediaContainers,
   mediaExtensions,
   mediaLimits,
+  videoExtensions,
 } from "../../shared/local-media";
 import type { MediaItemDetail } from "../../shared/domain";
 
@@ -97,7 +98,7 @@ export const fileInput = [
   Array.from(new Set(Object.values(mediaContainers))).join(","),
 ];
 
-async function runMediaTool(cmd: string[], signal: AbortSignal) {
+export async function runMediaTool(cmd: string[], signal: AbortSignal) {
   signal.throwIfAborted();
   const proc = Bun.spawn(cmd, { stdin: "ignore", stdout: "pipe", stderr: "ignore" });
   const abort = () => proc.kill("SIGKILL");
@@ -112,13 +113,13 @@ async function runMediaTool(cmd: string[], signal: AbortSignal) {
   }
 }
 
-async function probe(path: string, ext: string, signal: AbortSignal) {
+export async function inspectMediaTrack(path: string, kind: "audio" | "video", signal: AbortSignal) {
   const result = await runMediaTool(
     [
       "ffprobe",
       ...fileInput,
       "-select_streams",
-      "a:0",
+      kind === "audio" ? "a:0" : "V:0",
       "-show_entries",
       "stream=codec_type,duration:format=format_name,duration",
       "-of",
@@ -128,19 +129,29 @@ async function probe(path: string, ext: string, signal: AbortSignal) {
     signal
   );
   const { streams, format } = JSON.parse(result);
-  const audio = streams?.[0];
-  if (audio?.codec_type !== "audio" || format?.format_name?.split(",")[0] !== mediaContainers[ext]) {
-    throw invalidMedia();
-  }
-  const duration = Number(audio.duration ?? format.duration);
+  const stream = streams?.[0];
+  if (stream?.codec_type !== kind || typeof format?.format_name !== "string") return null;
+  return {
+    container: format.format_name.split(",")[0] as string,
+    duration: Number(stream.duration ?? format.duration),
+    mediaDuration: Number(format.duration),
+  };
+}
+
+async function probe(path: string, ext: string, signal: AbortSignal) {
+  const track = await inspectMediaTrack(path, "audio", signal);
+  if (!track || track.container !== mediaContainers[ext]) throw invalidMedia();
+  const { duration } = track;
   if (!Number.isFinite(duration) || duration <= 0) throw invalidMedia();
-  if (duration > maxMediaSeconds || Number(format.duration) > maxMediaSeconds) {
+  if (duration > maxMediaSeconds || track.mediaDuration > maxMediaSeconds) {
     throw new MediaImportError("MEDIA_TOO_LONG", "媒体过长，请先裁剪至 6 小时以内。", 413);
   }
   return duration;
 }
 
-type CommitMedia = (title: string, track: string, durationSec: number) => MediaItemDetail;
+type CommitMedia = (
+  title: string, track: string, durationSec: number, video?: { path: string; ext: string }
+) => MediaItemDetail;
 
 export async function importLocalMedia(
   request: Request,
@@ -198,7 +209,10 @@ export async function importLocalMedia(
     const seconds = await probe(track, ".m4a", signal);
     if (duration - seconds > Math.max(2, duration * 0.02)) throw invalidMedia();
     signal.throwIfAborted();
-    return commit(title, track, Math.ceil(seconds));
+    const keep = request.headers.get("X-EchoNote-Keep-Video") === "1" && videoExtensions.includes(ext);
+    const hasVideo = keep && (await inspectMediaTrack(source, "video", signal));
+    signal.throwIfAborted();
+    return commit(title, track, Math.ceil(seconds), hasVideo ? { path: source, ext } : undefined);
   } catch (err) {
     if (request.signal.aborted) throw new MediaImportError("IMPORT_CANCELLED", "已取消本地导入。");
     if (timeout?.aborted) throw new MediaImportError("IMPORT_TIMEOUT", "音轨提取超时，请先裁剪文件再试。");

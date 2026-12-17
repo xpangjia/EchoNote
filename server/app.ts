@@ -5,6 +5,10 @@ import { existsSync, statSync } from "node:fs";
 import { extname, join, resolve, sep } from "node:path";
 import { bodyLimit } from "hono/body-limit";
 import { importLocalMedia, MediaImportError } from "./services/local-media";
+import { DownloadError, MediaDownloads } from "./services/download";
+import { pdfOptions, type PdfSelection } from "../shared/pdf";
+import { pdfHtml } from "./services/pdf-template";
+import { PdfRenderError, renderPdf } from "./services/pdf-renderer";
 import { mediaConsent } from "../shared/local-media";
 import { maxSubtitleBytes, readSubtitles } from "./services/subtitles";
 import { detectLanguageFromText } from "./adapters/platforms/resolver";
@@ -13,6 +17,7 @@ import { streamSSE } from "hono/streaming";
 import { z } from "zod";
 import {
   formatDurationSec,
+  isUserMedia,
   formatTimestamp,
   LIBRARY_STATES,
   PLATFORM_REGISTRY,
@@ -34,6 +39,8 @@ import { LlmClientError } from "./adapters/llm/client";
 import { WEIBO_PC_UA } from "./adapters/platforms/weibo";
 
 const ALLOWED_IMAGE_HOST_SUFFIXES = [
+  "finder.video.qq.com",
+  "findermp.video.qq.com",
   "xyzcdn.net",
   "xiaoyuzhoufm.com",
   "ytimg.com",
@@ -77,7 +84,18 @@ const CreateItemSchema = ImportOptionsSchema.extend({
   input: z.string().min(1, "请粘贴视频或播客链接"),
 });
 
-const LibraryStateSchema = z.object({ libraryState: z.enum(LIBRARY_STATES) }).strict();
+const LibraryStateSchema = z
+  .object({ libraryState: z.enum(LIBRARY_STATES), folderId: z.string().min(1).nullable().optional() })
+  .strict()
+  .refine(({ libraryState, folderId }) => libraryState === "archived" || folderId === undefined);
+
+const FolderSchema = z
+  .object({ name: z.string().trim().min(1).max(80).regex(/^[^\p{Cc}]+$/u).transform((name) => name.normalize()) })
+  .strict();
+const NewFolderSchema = FolderSchema.extend({ itemId: z.string().min(1).optional() });
+const invalidFolder = { error: { code: "VALIDATION_ERROR", message: "请输入 1 至 80 个字符的文件夹名称。" } };
+const duplicateFolder = { error: { code: "FOLDER_EXISTS", message: "已有同名文件夹，请换一个名称。" } };
+const missingFolder = { error: { code: "NOT_FOUND", message: "找不到文件夹或笔记，请刷新后重试。" } };
 
 const RegenerateSummarySchema = z.object({
   preset: z.enum(SUMMARY_PRESETS).default("custom"),
@@ -172,6 +190,16 @@ function buildExportMarkdown(
   };
 }
 
+const PdfSelectionSchema: z.ZodType<PdfSelection> = z.object({
+  revision: z.number().int().nonnegative(),
+  intro: z.boolean(),
+  summaryId: z.string().trim().min(1).max(128).nullable(),
+  transcript: z.union([
+    z.object({ mode: z.literal("source") }).strict(),
+    z.object({ mode: z.enum(["translated", "bilingual"]), lang: z.enum(TARGET_LANGUAGES) }).strict(),
+  ]).nullable(),
+}).strict().refine((s) => s.intro || s.summaryId || s.transcript);
+
 export interface CreateAppOptions {
   store: EchoNoteStore;
   clientDistDir?: string;
@@ -182,6 +210,7 @@ export function createApp(options: CreateAppOptions) {
   const { store, clientDistDir, autoStartPipeline = true } = options;
   const bus = new ItemEventBus();
   const orchestrator = new PipelineOrchestrator(store, bus);
+  const downloads = new MediaDownloads(store);
   const app = new Hono();
 
   app.use("*", async (c, next) => {
@@ -231,7 +260,30 @@ export function createApp(options: CreateAppOptions) {
 
   app.get("/api/items", (c) => {
     const q = c.req.query("q");
-    return c.json({ items: store.listItems(q) });
+    return c.json({ items: store.listItems(q), folders: store.listFolders() });
+  });
+
+  app.post("/api/folders", async (c) => {
+    const parsed = NewFolderSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json(invalidFolder, 400);
+    const folder = store.createFolder(parsed.data.name, parsed.data.itemId);
+    if (!folder) return c.json(missingFolder, 404);
+    if (folder === "duplicate") return c.json(duplicateFolder, 409);
+    return c.json({ folder }, 201);
+  });
+
+  app.patch("/api/folders/:id", async (c) => {
+    const parsed = FolderSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json(invalidFolder, 400);
+    const folder = store.renameFolder(c.req.param("id"), parsed.data.name);
+    if (!folder) return c.json(missingFolder, 404);
+    if (folder === "duplicate") return c.json(duplicateFolder, 409);
+    return c.json({ folder });
+  });
+
+  app.delete("/api/folders/:id", (c) => {
+    if (!store.deleteFolder(c.req.param("id"))) return c.json(missingFolder, 404);
+    return c.json({ ok: true });
   });
 
   const consentError = {
@@ -240,6 +292,18 @@ export function createApp(options: CreateAppOptions) {
   };
   const confirmed = (request: Request) =>
     (request.headers.get("X-EchoNote-ASR") ?? "") === mediaConsent(store.getSettings());
+
+  function transcribeLocal(item: MediaItemDetail) {
+    const minutes = item.attachmentMaxMinutes;
+    if (!minutes || (item.transcribedSec ?? 0) >= minutes * 60)
+      return orchestrator.continueFullTranscription(item.id);
+    return orchestrator.continueFullTranscription(item.id, {
+      maxMinutes: minutes,
+      autoSummarize: false,
+      autoTranslate: false,
+      summaryPreset: "quick-brief",
+    });
+  }
 
   let receivingMedia = false;
   app.post("/api/local-media", async (c) => {
@@ -255,11 +319,11 @@ export function createApp(options: CreateAppOptions) {
         request,
         c.req.query("name")?.trim() ?? "",
         store.audioRoot,
-        (title, track, duration) => {
+        (title, track, duration, video) => {
           if (changed(request) || !confirmed(request))
             throw new MediaImportError(consentError.code, consentError.message, 409);
-          const saved = store.importLocalMedia(title, track, duration);
-          if (autoStartPipeline) orchestrator.continueFullTranscription(saved.id);
+          const saved = store.importLocalMedia(title, track, duration, video, c.req.query("itemId"));
+          if (autoStartPipeline) transcribeLocal(saved);
           return store.getItemDetail(saved.id)!;
         }
       );
@@ -380,8 +444,8 @@ export function createApp(options: CreateAppOptions) {
     if (!parsed.success) {
       return c.json({ error: { code: "VALIDATION_ERROR", message: "请选择有效的笔记状态。" } }, 400);
     }
-    const item = store.setLibraryState(c.req.param("id"), parsed.data.libraryState);
-    if (!item) return c.json({ error: { code: "NOT_FOUND", message: "未找到该记录。" } }, 404);
+    const item = store.setLibraryState(c.req.param("id"), parsed.data.libraryState, parsed.data.folderId);
+    if (!item) return c.json(missingFolder, 404);
     return c.json({ item });
   });
 
@@ -416,9 +480,9 @@ export function createApp(options: CreateAppOptions) {
       return c.json({ error: { code: "NOT_FOUND", message: "未找到该记录。" } }, 404);
     }
     if (changed(c.req.raw)) return c.json(conflict, 409);
-    if (item.platform === "local_media") {
+    if (isUserMedia(item) && item.stage !== "awaiting_media") {
       if (!confirmed(c.req.raw)) return c.json({ error: consentError }, 409);
-      if (!orchestrator.continueFullTranscription(id)) {
+      if (!transcribeLocal(item)) {
         return c.json(
           { error: { code: "CANNOT_CONTINUE", message: "请检查是否已有转写任务或本机音轨已移除。" } },
           409
@@ -458,7 +522,8 @@ export function createApp(options: CreateAppOptions) {
 
   app.post("/api/items/:id/continue", (c) => {
     const id = c.req.param("id");
-    if (store.getItemDetail(id)?.platform === "local_media" && !confirmed(c.req.raw)) {
+    const item = store.getItemDetail(id);
+    if (item && isUserMedia(item) && !confirmed(c.req.raw)) {
       return c.json({ error: consentError }, 409);
     }
     if (changed(c.req.raw)) return c.json(conflict, 409);
@@ -502,6 +567,31 @@ export function createApp(options: CreateAppOptions) {
         });
       });
     });
+  });
+
+  app.delete("/api/items/:id/video-cache", (c) => {
+    if (!store.clearVideoCopy(c.req.param("id")))
+      return c.json({ error: { code: "NO_VIDEO", message: "原视频副本已不存在。" } }, 404);
+    return c.json({ ok: true });
+  });
+
+  app.on(["POST", "GET"], "/api/items/:id/download/:kind", async (c) => {
+    const kind = c.req.param("kind");
+    if (kind !== "video" && kind !== "audio")
+      return c.json({ error: { code: "INVALID_KIND", message: "请选择音频或视频。" } }, 400);
+    const item = store.getItemDetail(c.req.param("id"));
+    if (!item) return c.json({ error: { code: "NOT_FOUND", message: "未找到该记录。" } }, 404);
+    try {
+      if (c.req.method === "GET") return await downloads.take(item, kind, c.req.query("ticket"));
+      if (changed(c.req.raw)) return c.json(conflict, 409);
+      const browser = c.req.header("X-EchoNote-Browser") || "";
+      if (browser && browser !== store.getSettings().cookiesBrowser) return c.json(conflict, 409);
+      const url = await downloads.prepare(item, kind, browser, c.req.raw.signal);
+      return c.json({ url });
+    } catch (error) {
+      if (!(error instanceof DownloadError)) throw error;
+      return c.json({ error: { code: "DOWNLOAD_FAILED", message: error.message } }, error.status);
+    }
   });
 
   app.delete("/api/items/:id/audio-cache", (c) => {
@@ -613,17 +703,15 @@ export function createApp(options: CreateAppOptions) {
         headers,
         redirect: "error",
       });
-      if (
-        !res.ok ||
-        !/^image\/(jpeg|png|webp|avif|gif)(?:;|$)/i.test(res.headers.get("content-type") ?? "")
-      ) {
+      const imageType = res.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
+      if (!res.ok || !imageType || !/^image\/(jpe?g|png|webp|avif|gif)$/.test(imageType)) {
         await res.body?.cancel();
         return c.text("Upstream error", 502);
       }
       return new Response(res.body, {
         status: 200,
         headers: {
-          "Content-Type": res.headers.get("content-type") ?? "image/jpeg",
+          "Content-Type": imageType === "image/jpg" ? "image/jpeg" : imageType,
           "Cache-Control": "public, max-age=86400",
         },
       });
@@ -756,6 +844,42 @@ export function createApp(options: CreateAppOptions) {
     const version = store.getTranslationVersion(c.req.param("id"), lang.data, c.req.param("versionId"));
     if (!version) return c.json({ error: { code: "NOT_FOUND", message: "译文版本不存在。" } }, 404);
     return c.json({ version });
+  });
+
+  app.post("/api/items/:id/export/pdf", async (c) => {
+    const parsed = PdfSelectionSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success)
+      return c.json({ error: { code: "INVALID_PDF", message: "请至少选择一项可导出的内容。" } }, 400);
+    const item = store.getItemDetail(c.req.param("id"));
+    if (!item) return c.json({ error: { code: "NOT_FOUND", message: "笔记已不存在。" } }, 404);
+    const selection = parsed.data;
+    const { transcript, summaryId, intro, revision } = selection;
+    const options = pdfOptions(item);
+    if (
+      revision !== item.transcriptRevision ||
+      (intro && !options.hasIntro) ||
+      (summaryId && !options.summaries.some((summary) => summary.id === summaryId)) ||
+      (transcript && !item.segments.length) ||
+      (transcript && transcript.mode !== "source" && !options.languages.some((x) => x.lang === transcript.lang))
+    ) {
+      return c.json({ error: { code: "PDF_CHANGED", message: "笔记内容已变化，请刷新并重新选择导出内容。" } }, 409);
+    }
+    try {
+      const bytes = await renderPdf(pdfHtml(item, selection), c.req.raw.signal);
+      const title = item.title.replace(/[\\/:*?"<>|\x00-\x1f\x7f]/g, "_").trim() || "EchoNote";
+      const filename = encodeURIComponent(Array.from(title).slice(0, 60).join("")).replace(/'/g, "%27");
+      return new Response(bytes, {
+        headers: {
+          "Cache-Control": "no-store",
+          "Content-Type": "application/pdf",
+          "Content-Disposition": "attachment; filename*=UTF-8''" + filename + ".pdf",
+        },
+      });
+    } catch (err) {
+      if (err instanceof PdfRenderError)
+        return c.json({ error: { code: "PDF_RENDER", message: err.message } }, err.status);
+      return c.json({ error: { code: "PDF_EXPORT", message: "未能生成 PDF，请稍后再试。" } }, 500);
+    }
   });
 
   app.get("/api/items/:id/export", (c) => {

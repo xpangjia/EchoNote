@@ -1,6 +1,6 @@
 import { parseMediaUrl } from "../shared/url-parser";
-import { describe, expect, test, afterEach } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { describe, expect, test, afterEach, spyOn } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -10,7 +10,11 @@ import {
   resolveMediaMetadata,
   sanitizeShownotesHtml,
 } from "../server/adapters/platforms/resolver";
-import { cleanAndShiftWhisperUnits } from "../server/adapters/asr/transcriber";
+import {
+  cleanAndShiftWhisperUnits,
+  RepetitiveTranscriptError,
+  transcribeAudioInChunks,
+} from "../server/adapters/asr/transcriber";
 import {
   assembleAcceptedTranslations,
   buildSummaryTitle,
@@ -21,7 +25,7 @@ import {
   translationTextAccepted,
 } from "../server/adapters/llm/client";
 import { TARGET_LANGUAGE_REGISTRY, TARGET_LANGUAGES } from "../shared/domain";
-import { EchoNoteStore } from "../server/db/store";
+import { DEFAULT_APP_SETTINGS, EchoNoteStore } from "../server/db/store";
 import { createApp } from "../server/app";
 
 describe("M1/M2 纯逻辑单元测试", () => {
@@ -89,6 +93,20 @@ Today we discuss <b>AI Agents</b> &amp; hardware.
     expect(cleanAndShiftWhisperUnits(lines, 0)).toEqual(lines);
   });
 
+  test("正常对话中夹杂成串的秒级循环也须拦截，保留短暂跟读和间隔较长的同句", () => {
+    const loop = Array.from({ length: 18 }, (_, i) => ({
+      startMs: (i + 1) * 1000,
+      endMs: (i + 2) * 1000,
+      text: i % 2 ? "湖边有光。" : "湖边有光！",
+    }));
+    const intro = { startMs: 0, endMs: 1000, text: "请听。" };
+    const outro = { startMs: 19000, endMs: 20000, text: "晚安。" };
+    expect(() => cleanAndShiftWhisperUnits([intro, ...loop, outro], 0)).toThrow(RepetitiveTranscriptError);
+    expect(cleanAndShiftWhisperUnits(loop.slice(0, 4), 0)).toEqual(loop.slice(0, 4));
+    const spaced = loop.map((u) => ({ ...u, startMs: u.startMs * 6, endMs: u.endMs * 6 }));
+    expect(cleanAndShiftWhisperUnits(spaced, 0)).toEqual(spaced);
+  });
+
   test("Whisper 多人轮读同一长句时保留独立时间轴，去掉零时长和失真的重复", () => {
     const text = "The waves rolled softly over the sand in the morning.";
     const timestamps = [0, 3500, 7000, 8000, 8000, 12_000];
@@ -144,6 +162,112 @@ Today we discuss <b>AI Agents</b> &amp; hardware.
     expect(safe).toContain('href="https://example.com"');
     expect(safe).toContain("/api/proxy/image?url=");
   });
+});
+
+test("本机只重识别循环区间并保留前后对话，重识别失败时不写入进度", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "echonote-loop-"));
+  const model = join(dir, "model.bin");
+  writeFileSync(model, "test");
+  const processes: { spawn(cmd: string[], opts: { stdout: "pipe"; stderr: "pipe" }): unknown } = Bun;
+  const spawn = spyOn(processes, "spawn");
+  const loop = Array.from({ length: 20 }, (_, i) => ({
+    offsets: { from: i * 1000, to: (i + 1) * 1000 },
+    text: i < 10 ? "河边的灯。" : "河畔的灯。",
+  }));
+  const initial = [
+    { offsets: { from: 0, to: 30000 }, text: "日落。" },
+    ...loop.map(({ offsets, text }, i) => ({
+      offsets: { from: 30000 + offsets.from, to: 30000 + offsets.to },
+      text: i === 8 ? "河畔的灯。" : text,
+    })),
+    { offsets: { from: 50000, to: 60000 }, text: "日出。" },
+  ];
+  let calls = 0;
+  const cuts: number[][] = [];
+  let recovered = [{ offsets: { from: 0, to: 20000 }, text: "月亮升起。" }];
+  spawn.mockImplementation((cmd) => {
+    if (cmd[0] === "ffmpeg") {
+      cuts.push([Number(cmd[cmd.indexOf("-ss") + 1]), Number(cmd[cmd.indexOf("-t") + 1])]);
+    }
+    if (cmd[0] === "whisper-cli") {
+      const transcription = ++calls === 1 ? initial : recovered;
+      writeFileSync(cmd[cmd.indexOf("-of") + 1]! + ".json", JSON.stringify({ transcription }));
+    }
+    return {
+      stdout: new Response(cmd[0] === "ffprobe" ? "360" : "").body!,
+      stderr: new Response("").body!,
+      exited: Promise.resolve(0),
+    };
+  });
+  const saved: unknown[] = [];
+  const run = () =>
+    transcribeAudioInChunks({
+      sourceAudioPath: join(dir, "source.m4a"),
+      workDir: dir,
+      titleHint: "山水",
+      settings: { ...DEFAULT_APP_SETTINGS, asrProvider: "local_whisper", whisperModelPath: model },
+      durationSecHint: 360,
+      startFromSec: 300,
+      onChunkDone: ({ endSec, segments }) => saved.push({ endSec, segments }),
+    });
+  try {
+    await run();
+    expect(cuts).toEqual([
+      [300, 60],
+      [30, 20],
+    ]);
+    expect(saved).toEqual([
+      {
+        endSec: 360,
+        segments: [
+          { startMs: 300000, endMs: 330000, text: "日落。" },
+          { startMs: 330000, endMs: 350000, text: "月亮升起。" },
+          { startMs: 350000, endMs: 360000, text: "日出。" },
+        ],
+      },
+    ]);
+    for (const failure of [loop, []]) {
+      recovered = failure;
+      calls = 0;
+      await expect(run()).rejects.toBeInstanceOf(RepetitiveTranscriptError);
+      expect(calls).toBe(2);
+      expect(saved).toHaveLength(1);
+    }
+
+    calls = 0;
+    cuts.length = 0;
+    saved.length = 0;
+    recovered = [{ offsets: { from: 0, to: 10000 }, text: "星光。" }];
+    initial.splice(
+      0,
+      initial.length,
+      ...loop.slice(0, 10),
+      { offsets: { from: 10000, to: 50000 }, text: "保留原声中的对话。" },
+      ...loop.slice(10).map(({ offsets, text }) => ({
+        offsets: { from: 40000 + offsets.from, to: 40000 + offsets.to },
+        text,
+      }))
+    );
+    await run();
+    expect(cuts).toEqual([
+      [300, 60],
+      [0, 10],
+      [50, 10],
+    ]);
+    expect(saved).toEqual([
+      {
+        endSec: 360,
+        segments: [
+          { startMs: 300000, endMs: 310000, text: "星光。" },
+          { startMs: 310000, endMs: 350000, text: "保留原声中的对话。" },
+          { startMs: 350000, endMs: 360000, text: "星光。" },
+        ],
+      },
+    ]);
+  } finally {
+    spawn.mockRestore();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 describe("翻译稿语言契约", () => {

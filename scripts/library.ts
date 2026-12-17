@@ -19,9 +19,11 @@ import fs, {
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { z } from "zod";
+import { videoExtensions } from "../shared/local-media";
 
 const dbFile = "echonote.db";
 const media = /^audio\/[A-Za-z0-9_-]+\/(?:audio|source)\.(?:m4a|mp3|wav|aac|opus|webm|flac|ogg)$/;
+const video = /^audio\/[A-Za-z0-9_-]+\/original\.(?:mp4|mov|mkv|webm)$/;
 const manifestSchema = z
   .object({
     format: z.literal("echonote-library"),
@@ -34,7 +36,7 @@ const manifestSchema = z
       .array(
         z
           .object({
-            path: z.string().refine((s) => s === dbFile || media.test(s)),
+            path: z.string().refine((s) => s === dbFile || media.test(s) || video.test(s)),
             size: z.number().int().nonnegative(),
             sha256: z.string().regex(/^[a-f0-9]{64}$/),
           })
@@ -105,6 +107,7 @@ function inspect(db: Database) {
   }[];
   const allowed = new Set([
     "items",
+    "archive_folders",
     "transcript_segments",
     "summary_versions",
     "translations",
@@ -125,11 +128,16 @@ function inspect(db: Database) {
       !db.query("PRAGMA foreign_key_check").get(),
     "SQLite 完整性校验失败"
   );
-  const rows = db.query("SELECT id, local_audio_path FROM items ORDER BY id").all() as {
+  const hasVideo = db.query("SELECT 1 FROM pragma_table_info('items') WHERE name='local_video_ext'").get();
+  const rows = db.query(`SELECT id, local_audio_path, ${hasVideo ? "local_video_ext" : "NULL AS local_video_ext"} FROM items ORDER BY id`).all() as {
     id: string;
     local_audio_path: string | null;
+    local_video_ext: string | null;
   }[];
-  for (const row of rows) check(/^[A-Za-z0-9_-]+$/.test(row.id), "条目编号无效");
+  for (const row of rows) {
+    check(/^[A-Za-z0-9_-]+$/.test(row.id), "条目编号无效");
+    check(row.local_video_ext === null || (row.local_audio_path && videoExtensions.includes(row.local_video_ext)), "视频引用无效");
+  }
   return rows;
 }
 
@@ -182,11 +190,12 @@ function backup(source: string, output: string) {
           UPDATE translations SET error_message=NULL;
         `);
         const update = db.query("UPDATE items SET local_audio_path=? WHERE id=?");
-        for (const { id, local_audio_path: raw } of rows) {
+        for (const { id, local_audio_path: raw, local_video_ext } of rows) {
           if (raw == null) continue;
           const path = audioPath(id, raw);
           check(raw === path || safePath(raw) === join(source, path), "音频越出当前条目目录或包含非法路径");
           audio.push(path);
+          if (local_video_ext) audio.push(`audio/${id}/original${local_video_ext}`);
           update.run(path, id);
         }
       })();
@@ -268,11 +277,12 @@ function verify(root: string): Manifest {
       "备份包含未移除的服务配置或临时媒体链接"
     );
     const unclaimed = new Set(expected);
-    for (const { id, local_audio_path: raw } of rows) {
+    for (const { id, local_audio_path: raw, local_video_ext } of rows) {
       if (raw == null) continue;
       check(raw === audioPath(id, raw) && unclaimed.delete(raw), "音频路径与清单不匹配");
+      if (local_video_ext) check(unclaimed.delete(`audio/${id}/original${local_video_ext}`), "视频路径与清单不匹配");
     }
-    check(unclaimed.size === 2, "备份包含未关联的音频");
+    check(unclaimed.size === 2, "备份包含未关联的媒体");
   } finally {
     db.close();
   }
@@ -331,8 +341,9 @@ export function library(args: string[]) {
 if (import.meta.main) {
   try {
     const result = library(process.argv.slice(2));
+    const videos = result.files.filter(({ path }) => video.test(path)).length;
     console.log(
-      `完成，${result.itemCount} 条笔记，${result.files.length - 1} 个音频。未包含服务设置，恢复后需重新配置模型。`
+      `完成，${result.itemCount} 条笔记，${result.files.length - 1 - videos} 个音频，${videos} 个视频。未包含服务设置，恢复后需重新配置模型。`
     );
   } catch (error) {
     console.error(
